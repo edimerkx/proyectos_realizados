@@ -19,11 +19,15 @@ Sensores → ESP8266 → Wi-Fi → servidor PHP → panel web y archivos CSV.
 
 ## Material publicado y versiones
 
-Se incluyen fotos del equipo y del montaje, una vista 3D de la PCB y un archivo ZIP con el servidor version7.1 y el firmware GPT_V2_envio, como referencias del desarrollo. Se retiraron claves, direcciones internas, registros de medición y copias antiguas.
+Se incluyen fotos del equipo y del montaje, una vista 3D de la PCB y un archivo ZIP con el servidor version7.1 y el firmware sketch del sensor, como referencias del desarrollo. Se retiraron claves, direcciones internas, registros de medición y copias antiguas.
 
-El firmware GPT_V2_envio es una revisión de envío con presión configurada a 10 muestras por segundo, cola RAM y confirmación de lotes. Su documentación de origen indica que requiere prueba en la placa. El receptor pressure_sync.php que necesita no está en la carpeta suministrada: este firmware y el servidor version7.1 no forman un paquete listo para ejecutar juntos. La versión7.1 conserva el receptor CSV anterior save_data.php.
+El firmware sketch del sensor es una revisión de envío con presión configurada a 10 muestras por segundo, cola RAM y confirmación de lotes. Su documentación de origen indica que requiere prueba en la placa. El receptor pressure_sync.php que necesita no está en la carpeta suministrada: este firmware y el servidor version7.1 no forman un paquete listo para ejecutar juntos. La versión7.1 conserva el receptor CSV anterior save_data.php.
 
 Las fotos documentan el montaje existente. La captura del panel más reciente corresponde a una evolución del sistema y no se incluye como demostración ejecutable. No se verificó el hardware ni se compiló el firmware en esta publicación.
+
+## Esquemático
+
+[Ver o descargar el esquemático electrónico](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/esquematico.pdf).
 
 ## Código de referencia
 
