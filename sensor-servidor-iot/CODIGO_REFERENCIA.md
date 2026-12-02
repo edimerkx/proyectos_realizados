@@ -1,6 +1,550 @@
 # Código de referencia del sensor y servidor
 
-Fuentes saneadas para lectura. Consultá README.md para compatibilidad y configuración. El ZIP del portafolio conserva la estructura de carpetas.
+Fuentes saneadas para lectura. Consultá README.md para compatibilidad y configuración. El ZIP del portafolio conserva la estructura de carpetas e incluye el esquemático.
+
+## firmware/sketch_sensor/http_complete.h
+
+```cpp
+#pragma once
+#include <stddef.h>
+#include <string.h>
+// Only finish a fixed-length response after all bytes have arrived.
+// Unknown framing falls back to the existing disconnect/timeout handling.
+inline bool httpResponseComplete(const char* s, size_t n) {
+  const char* end=strstr(s,"\r\n\r\n");
+  if(!end)return false;
+  const char* line=strstr(s,"\r\n");
+  if(!line)return false;
+  line+=2;bool found=false;size_t length=0;
+  while(line<end){
+    const char* next=strstr(line,"\r\n");if(!next)return false;
+    const char* colon=(const char*)memchr(line,':',next-line);
+    if(colon){
+      size_t count=colon-line;char name[32]={0};
+      if(count<sizeof(name))for(size_t i=0;i<count;i++)name[i]=(line[i]>='A'&&line[i]<='Z')?line[i]+32:line[i];
+      if(strcmp(name,"transfer-encoding")==0)return false;
+      if(strcmp(name,"content-length")==0){
+        if(found)return false;
+        const char* p=colon+1;while(p<next&&(*p==' '||*p=='\t'))p++;
+        if(p==next||*p<'0'||*p>'9')return false;
+        while(p<next&&*p>='0'&&*p<='9'){length=length*10+(*p++-'0');if(length>4096)return false;}
+        while(p<next&&(*p==' '||*p=='\t'))p++;
+        if(p!=next)return false;found=true;
+      }
+    }
+    line=next+2;
+  }
+  size_t header=(end-s)+4;
+  return found&&n>=header&&n-header>=length;
+}
+
+```
+
+## firmware/sketch_sensor/sketch_sensor.ino
+
+```cpp
+#include <ESP8266WiFi.h>
+#include <DNSServer.h>
+#include <ESP8266WebServer.h>
+#include <WiFiManager.h>  // https://github.com/tzapu/WiFiManager
+#include <EEPROM.h>
+#include <Adafruit_MAX31865.h>
+#include <ESPAsyncTCP.h>
+#include "http_complete.h"
+#include <Adafruit_SPIDevice.h>
+#include <Adafruit_ADS1X15.h>
+#include <LiquidCrystal_PCF8574.h>
+#include <Wire.h>
+#include <DallasTemperature.h>
+#include <OneWire.h>
+#include <time.h>
+#include <sys/time.h>
+extern "C" {
+#include <user_interface.h>
+}
+// ===== CONFIGURACIÓN =====
+#define DOUBLE_RESET_TIME 5000  // ms entre dos resets
+#define FLAG_ADDR 0             // Dirección EEPROM para flag
+#define ZERO_ADDR 4
+#define MAX_CS 15       // GPIO15 = D8 en NodeMCU
+#define RREF 430.0      // Resistencia de referencia (ohm)
+#define RTD_TYPE PT100  // Tipo de sensor
+#define RL 2
+#define BZ 16
+#define NUM_MUESTRAS 1
+
+
+// Frecuencias configurables aqui, no desde el servidor.
+const unsigned long PERIODO_PRESION = 100; // ms: 100 = 10 muestras/segundo
+const unsigned long PERIODO_TEMPERATURA = 1000; // interna, gobierna el rele
+const unsigned long PERIODO_TEMP_EXTERNA = 2000;
+const unsigned long DS_ESPERA_MIN = 800, DS_TIMEOUT = 1200;
+const uint8_t DS_MAX_INTENTOS = 3;
+const unsigned long PERIODO_ENVIO = 500; // hasta cinco muestras por envio, adquisicion a 10 Hz
+static_assert(PERIODO_PRESION >= 20, "Revisar adquisicion para intervalos menores a 20 ms");
+const unsigned long PERIODO_CONTROL = 5000;
+const unsigned long PERIODO_RESUMEN = 1000; // CSV original: una fila/segundo
+const char CREDENCIAL[] = "CONFIGURAR_TOKEN_DEL_DISPOSITIVO";
+
+const float umbralTemp = 70.0; // temperatura límite aquí
+bool activadoPermanente = false; 
+
+unsigned long tControl = 0;
+
+
+LiquidCrystal_PCF8574 lcd(0x27);  // Dirección I2C más común (0x27 o 0x3F)
+Adafruit_ADS1115 ads;             /* Use this for the 16-bit version */
+Adafruit_MAX31865 sensorMAX = Adafruit_MAX31865(MAX_CS);
+Adafruit_SPIDevice maxSPI(MAX_CS, 1000000, SPI_BITORDER_MSBFIRST, SPI_MODE1);
+// variables de presion
+const float PRESION_MAX = 250.0;
+const float VOLTAJE_MIN = 0.6;  //@4mA
+const float VOLTAJE_MAX = 3.0;  //@20mA
+
+// peso del arduino nano
+float pesoNano = NAN;
+float tempDS = NAN;
+
+int16_t adc0;
+float tempFiltrada = NAN;
+float presFiltrada = NAN;
+
+// parámetros de filtro
+const float ALPHA_TEMP = 0.4;  // suavizado medio
+const float ALPHA_PRES = 0.4;
+
+
+
+// frilto de media
+
+float presionMuestras[NUM_MUESTRAS] = { 0 };
+int indiceMuestra = 0;
+
+// IP de tu servidor local
+const char* serverName = "servidor.example";
+
+
+String mode = "TEMP";  // modo por defecto
+
+float ajusteCero = 0.0;  //  Ajuste de cero
+
+OneWire oneWire(BZ);
+DallasTemperature sensors(&oneWire);
+DeviceAddress direccionDS;
+bool direccionDSValida=false;
+
+// ==========================================================
+void setup() {
+  Serial.begin(115200);
+  sensors.begin();
+  sensors.setResolution(12);
+  sensors.setWaitForConversion(false);
+  direccionDSValida=sensors.getAddress(direccionDS,0) && direccionDS[0]==0x28;
+  Serial.setTimeout(10);
+  // lcd.init();
+  //pinMode(BZ, OUTPUT);
+  //digitalWrite(BZ, HIGH);
+  pinMode(RL, OUTPUT);
+  digitalWrite(RL, LOW);
+  delay(1000);
+  //digitalWrite(BZ, LOW);
+
+  Wire.begin(4, 5);  // SDA, SCL
+  delay(100);
+  lcd.begin(16, 2);       // LCD de 16x2
+  lcd.setBacklight(255);  // Encender luz de fondo
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("INICIANDO...");
+
+  lcd.setCursor(0, 1);
+  lcd.print("UIDET IEA");
+  delay(1000);  // Delay important
+
+  // 3. Inicializar ADS1115
+  //Serial.println("Iniciando ADS1115...");
+  if (!ads.begin()) {
+    // Serial.println("Fallo ADS1115!");
+    lcd.clear();
+    lcd.print("Error ADS1115");
+    while (1) delay(100);
+  }
+  ads.setGain(GAIN_ONE);
+  ads.setDataRate(RATE_ADS1115_128SPS);
+  // Serial.println("ADS1115 OK");
+
+  //Serial.println("\nIniciando sensor MAX31865...");
+  sensorMAX.begin(MAX31865_2WIRE);
+  maxSPI.begin();
+  // Serial.println("Listo. Leyendo temperatura...");
+
+
+  //Serial.println("\n\nIniciando...");
+
+  EEPROM.begin(16);  //en vez de 4, algo más grande (16 bytes alcanza)
+  byte flag = EEPROM.read(FLAG_ADDR);
+
+  if (flag == 0xAA) {
+    // Serial.println("🟡 Doble reset detectado → modo configuración Wi-Fi");
+    EEPROM.write(FLAG_ADDR, 0x00);
+    EEPROM.commit();
+    startConfigPortal();
+  } else {
+    EEPROM.write(FLAG_ADDR, 0xAA);
+    EEPROM.commit();
+    delay(DOUBLE_RESET_TIME);
+    EEPROM.write(FLAG_ADDR, 0x00);
+    EEPROM.commit();
+    startNormalMode();
+  }
+  //    establecerCero(); // Llama a la función para ajustar el cero
+  ajusteCero = leerAjusteCeroEEPROM();
+    configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");  // Argentina UTC-3
+
+  Serial.println("Sincronizando hora...");
+  time_t now = time(nullptr);
+
+  while (now < 1000000000) {
+    delay(500);
+    Serial.print(".");
+    now = time(nullptr);
+  }
+  Serial.println("\nHora sincronizada.");
+  iniciarAdquisicion();
+}
+
+
+void establecerCero() {
+  adc0 = ads.readADC_Differential_0_3();
+  float Volt_leido = adc0 * (4.096 / 32768);
+  float presionActual = ((Volt_leido - VOLTAJE_MIN) / (VOLTAJE_MAX - VOLTAJE_MIN)) * PRESION_MAX;
+  ajusteCero = presionActual;
+  guardarAjusteCeroEEPROM(ajusteCero);  // <<--- guardar en EEPROM
+                                        // Serial.println("Ajuste de cero configurado: " + String(ajusteCero));
+}
+
+void guardarAjusteCeroEEPROM(float valor) {
+  EEPROM.put(ZERO_ADDR, valor);  // guarda el float en ZERO_ADDR
+  EEPROM.commit();
+}
+
+float leerAjusteCeroEEPROM() {
+  float valor;
+  EEPROM.get(ZERO_ADDR, valor);
+
+  // por si la EEPROM está "sucia"
+  if (isnan(valor) || valor < -PRESION_MAX || valor > PRESION_MAX) {
+    valor = 0.0;
+  }
+
+  return valor;
+}
+
+
+float calcularMediaMovil(float nuevaMuestra) {
+
+  presionMuestras[indiceMuestra] = nuevaMuestra;       // nueva muestra
+  indiceMuestra = (indiceMuestra + 1) % NUM_MUESTRAS;  // Mover al siguiente índice
+
+  float suma = 0;
+  for (int i = 0; i < NUM_MUESTRAS; i++) {
+    suma += presionMuestras[i];  // Sumar todas las muestras
+  }
+  return suma / NUM_MUESTRAS;  // Retornar media
+}
+
+float filtrarEMA(float muestra, float valorPrevio, float alpha) {
+  if (isnan(valorPrevio)) {
+    // Primera vez: inicializar con la propia medida
+    return muestra;
+  }
+  return valorPrevio + alpha * (muestra - valorPrevio);
+}
+
+// ==========================================================
+// Portal WiFiManager para configurar SSID y password
+void startConfigPortal() {
+  WiFiManager wm;
+  // Configurar timeout más corto para no bloquear tanto el LCD
+  wm.setConfigPortalTimeout(180);
+  wm.setConnectTimeout(30);
+
+  wm.setDebugOutput(true);
+  const char* apName = "ESP8266-Setup";
+
+  if (!wm.startConfigPortal(apName)) {
+    //  Serial.println("❌ No se pudo configurar. Reiniciando...");
+    delay(3000);
+    ESP.restart();
+  }
+
+  // Serial.println("✅ Nueva configuración guardada. Reiniciando...");
+  delay(2000);
+  ESP.restart();
+}
+
+// ==========================================================
+// Conexión normal (usa la red guardada)
+void startNormalMode() {
+  WiFiManager wm;
+  // Configurar timeout
+  wm.setConnectTimeout(30);
+  if (!wm.autoConnect("ESP8266-Setup")) {
+    // Serial.println("❌ No se pudo conectar. Reiniciando...");
+    delay(3000);
+    ESP.restart();
+  }
+  delay(2000);
+
+  // Serial.println("✅ Conectado a Wi-Fi");
+  // Serial.print("SSID: ");
+  // Serial.println(WiFi.SSID());
+  // Serial.print("IP local: ");
+  // Serial.println(WiFi.localIP());
+}
+
+// ==========================================================
+
+// Cola RAM: 200 muestras, unos 20 s a 10 Hz. No persiste al apagar.
+// pressure_sync.php guarda el CSV original a 1 Hz y presion_10hz.csv a 10 Hz.
+// T1/T2/peso son el ultimo valor disponible. Tiempo de adquisicion, no de recepcion.
+// Reloj NTP en milisegundos; relojMs permite evaluar intervalos aunque NTP corrija la hora.
+struct Muestra { uint64_t tiempoMs; uint32_t secuencia, relojMs; float presion, presionSinFiltro, t1, t2, peso; bool resumen; };
+const uint16_t CAPACIDAD = 200;
+const uint16_t MAX_LOTE = 5; // peticion pequena enviada de una vez
+Muestra cola[CAPACIDAD];
+uint16_t cabeza=0, cantidad=0, enLote=0;
+unsigned long proximaPresion=0, proximaTemperatura=0, proximoEnvio=0, proximoControl=0;
+unsigned long inicioMAX=0, inicioDS=0, inicioRed=0, proximoResumen=0;
+uint32_t secuencia=0;
+char arranque[33];
+uint32_t perdidasCola=0, plazosPerdidos=0;
+uint8_t faseMAX=0, tipoRed=0, siguienteControl=0;
+bool redActiva=false, redTerminada=false;
+uint8_t faseDS=0, intentosDS=0;
+unsigned long proximaDS=0, revisionDS=0, proximoLCD=0;
+uint32_t erroresDS=0;
+AsyncClient red;
+String peticion, respuesta;
+size_t bytesEnviados=0;
+size_t bytesConfirmadosTCP=0;
+bool salidaPendiente=false;
+const size_t MAX_PETICION=1400;
+
+void continuarEscritura() {
+  if (!red.connected()) return;
+  // Una sola insercion: nunca reenviar bytes ya aceptados por tcp_write.
+  if (salidaPendiente) {
+    if(red.send())salidaPendiente=false;
+    return;
+  }
+  if(bytesEnviados || !red.canSend())return;
+  if(peticion.length()>MAX_PETICION){
+    Serial.printf("Peticion demasiado grande: %u bytes; lote conservado\n",(unsigned)peticion.length());
+    red.close(true);redTerminada=true;return;
+  }
+  if(red.space()<peticion.length())return;
+  bytesEnviados=red.add(peticion.c_str(),peticion.length(),ASYNC_WRITE_FLAG_COPY);
+  if(bytesEnviados!=peticion.length()){
+    if(bytesEnviados){red.close(true);redTerminada=true;}
+    return;
+  }
+  salidaPendiente=!red.send();
+}
+
+void iniciarAdquisicion() {
+  Serial.println("TGN envio v2: 10 Hz, lotes de hasta 5 muestras");
+  respuesta.reserve(2048); peticion.reserve(1400);
+  uint32_t azar[4];os_get_random((unsigned char*)azar,sizeof(azar));
+  snprintf(arranque,sizeof(arranque),"%08lx%08lx%08lx%08lx",(unsigned long)azar[0],(unsigned long)azar[1],(unsigned long)azar[2],(unsigned long)azar[3]);
+  proximoResumen=millis()+PERIODO_RESUMEN;
+  red.onConnect([](void*,AsyncClient* c){c->setNoDelay(true);});
+  red.onAck([](void*,AsyncClient*,size_t n,uint32_t){bytesConfirmadosTCP+=n;});
+  red.onData([](void*,AsyncClient* c,void* datos,size_t n){
+    if(respuesta.length()+n>4096){c->close(true);redTerminada=true;return;}
+    respuesta.concat((const char*)datos,n);
+  });
+  red.onDisconnect([](void*,AsyncClient*){redTerminada=true;});
+  red.onError([](void*,AsyncClient*,int8_t){redTerminada=true;});
+  WiFi.setAutoReconnect(true);
+  proximaPresion=millis()+PERIODO_PRESION;
+  proximaTemperatura=millis(); proximoEnvio=millis()+PERIODO_ENVIO;
+  proximoControl=millis()+PERIODO_CONTROL;
+}
+
+void medirPresion() {
+  struct timeval tv;gettimeofday(&tv,nullptr);
+  uint32_t instante=millis();
+  adc0=ads.readADC_Differential_0_3();
+  float voltaje=adc0*(4.096f/32768.0f);
+  float presion=((voltaje-VOLTAJE_MIN)/(VOLTAJE_MAX-VOLTAJE_MIN))*PRESION_MAX-ajusteCero;
+  // Conserva escala, filtro y comportamiento fuera de rango del original.
+  if(presion>0 && presion<PRESION_MAX+10)
+    presFiltrada=calcularMediaMovil(filtrarEMA(presion,presFiltrada,ALPHA_PRES));
+  else presFiltrada=0;
+  if(cantidad<CAPACIDAD){
+    bool resumen=(int32_t)(instante-proximoResumen)>=0;
+    if(resumen)proximoResumen+=((instante-proximoResumen)/PERIODO_RESUMEN+1)*PERIODO_RESUMEN;
+    cola[(cabeza+cantidad)%CAPACIDAD]={(uint64_t)tv.tv_sec*1000+tv.tv_usec/1000,++secuencia,instante,presFiltrada,presion,tempFiltrada,tempDS,pesoNano,resumen};
+    cantidad++;
+  }else perdidasCola++;
+}
+
+void atenderTemperaturas() {
+  unsigned long ahora=millis();
+  if((int32_t)(ahora-proximaTemperatura)>=0 && faseMAX==0){
+    proximaTemperatura=ahora+PERIODO_TEMPERATURA;
+    // Mismo single-shot de Adafruit, separado en fases para no detener presion.
+    sensorMAX.clearFault(); sensorMAX.enableBias(true); inicioMAX=millis(); faseMAX=1;
+
+  }
+  if(faseMAX==1 && millis()-inicioMAX>=10){
+    // Configuracion original: bias, single-shot, PT100 de 2 hilos, filtro 60 Hz.
+    uint8_t comando[2]={0x80,0xA0}; maxSPI.write(comando,2);
+    inicioMAX=millis();faseMAX=2;
+  }else if(faseMAX==2 && millis()-inicioMAX>=65){
+    uint8_t direccion=MAX31865_RTDMSB_REG, datos[2]={0,0};
+    bool ok=maxSPI.write_then_read(&direccion,1,datos,2);
+    uint16_t raw=((uint16_t)datos[0]<<8)|datos[1];
+    uint8_t fallo=sensorMAX.readFault();sensorMAX.enableBias(false);
+    float t=sensorMAX.calculateTemperature(raw>>1,100.0,RREF);
+    if(!ok || fallo || (raw&1) || !isfinite(t) || t < -50 || t > 200){tempFiltrada=NAN;sensorMAX.clearFault();}
+    else tempFiltrada=filtrarEMA(t,tempFiltrada,ALPHA_TEMP);
+    if(tempFiltrada>umbralTemp && !activadoPermanente){digitalWrite(RL,HIGH);activadoPermanente=true;}
+    faseMAX=0;
+  }
+  atenderTemperaturaExterna();
+  if((int32_t)(millis()-proximoLCD)>=0 && (int32_t)(proximaPresion-millis())>20){
+    proximoLCD=millis()+1000;
+    char texto[32];lcd.setCursor(0,0);
+    snprintf(texto,sizeof(texto),"T:%5.1f T:%5.1f  ",tempFiltrada,tempDS);lcd.print(texto);
+    lcd.setCursor(0,1);snprintf(texto,sizeof(texto),"p:%6.1f Br     ",presFiltrada);lcd.print(texto);
+  }
+}
+
+// Cada llamada realiza un paso breve; nunca espera con delay ni bucles de conversion.
+void falloTemperaturaExterna(const char* motivo) {
+  ++erroresDS;tempDS=NAN;faseDS=0;
+  Serial.printf("DS18B20: %s; fallos=%lu\n",motivo,(unsigned long)erroresDS);
+}
+
+void atenderTemperaturaExterna() {
+  unsigned long ahora=millis();
+  if(mode!="TEMP"){faseDS=0;tempDS=NAN;return;}
+  // Prioridad a la siguiente adquisicion de presion (100 ms).
+  if((int32_t)(proximaPresion-ahora)<20)return;
+  if(faseDS==0){
+    if((int32_t)(ahora-proximaDS)<0)return;
+    proximaDS=ahora+PERIODO_TEMP_EXTERNA;
+    if(!direccionDSValida){
+      direccionDSValida=sensors.getAddress(direccionDS,0) && direccionDS[0]==0x28;
+      if(!direccionDSValida){falloTemperaturaExterna("direccion no detectada");return;}
+    }
+    if(!oneWire.reset()){falloTemperaturaExterna("sin pulso de presencia");return;}
+    sensors.requestTemperatures();inicioDS=millis();revisionDS=inicioDS+DS_ESPERA_MIN;
+    intentosDS=0;faseDS=1;return;
+  }
+  if((int32_t)(ahora-revisionDS)<0)return;
+  if(faseDS==1){
+    if(sensors.isConversionComplete()){faseDS=2;revisionDS=ahora;return;}
+    if(ahora-inicioDS>=DS_TIMEOUT){falloTemperaturaExterna("conversion no termina");return;}
+    revisionDS=ahora+20;return;
+  }
+  // Leer directamente por direccion guardada: no buscar el sensor cada vez.
+  uint8_t scratch[9]={0};const char* error=nullptr;
+  bool leido=sensors.readScratchPad(direccionDS,scratch);
+  bool todoCero=true;for(uint8_t i=0;i<9;i++)if(scratch[i])todoCero=false;
+  if(!leido)error="fallo al leer bus";
+  else if(todoCero||OneWire::crc8(scratch,8)!=scratch[8])error="datos/CRC invalidos";
+  else {
+    int16_t raw=(int16_t)(((uint16_t)scratch[1]<<8)|scratch[0]);
+    switch(scratch[4]&0x60){case 0x00:raw&=~7;break;case 0x20:raw&=~3;break;case 0x40:raw&=~1;break;}
+    float t=raw/16.0f;
+    if(t < -55 || t > 125)error="temperatura fuera de rango";
+    else {tempDS=t;faseDS=0;return;}
+  }
+  ++intentosDS;
+  Serial.printf("DS18B20: intento %u/%u, %s\n",intentosDS,DS_MAX_INTENTOS,error);
+  if(intentosDS>=DS_MAX_INTENTOS){falloTemperaturaExterna(error);return;}
+  revisionDS=millis()+20; // Releer la misma conversion sin bloquear la presion.
+}
+
+void abrirPeticion(uint8_t tipo,const char* ruta,const String& cuerpo="") {
+  tipoRed=tipo;respuesta="";bytesEnviados=0;bytesConfirmadosTCP=0;salidaPendiente=false;redTerminada=false;
+  peticion=String(tipo==1?"POST ":"GET ")+ruta+" HTTP/1.1\r\nHost: servidor.example\r\nConnection: close\r\n";
+  if(tipo==1)peticion+="Content-Type: application/x-www-form-urlencoded\r\nContent-Length: "+String(cuerpo.length())+"\r\n";
+  peticion+="\r\n";peticion+=cuerpo;inicioRed=millis();redActiva=true;
+  if(!red.connect(IPAddress(192,168,0,129),80))redTerminada=true;
+}
+
+void prepararLote() {
+  if(!enLote)enLote=min(cantidad,MAX_LOTE);
+  String cuerpo=String("boot=")+arranque+"&token="+CREDENCIAL+"&data=";cuerpo.reserve(8192);
+  for(uint16_t i=0;i<enLote;i++){
+    const Muestra& m=cola[(cabeza+i)%CAPACIDAD];
+    char tiempo[24];snprintf(tiempo,sizeof(tiempo),"%llu",(unsigned long long)m.tiempoMs);
+    cuerpo+=String(m.secuencia)+","+tiempo+","+String(m.relojMs)+","+String(m.presionSinFiltro,4)+","+String(m.presion,2)+","+String(m.t1,1)+","+String(m.t2,1)+","+String(m.peso,2)+","+(m.resumen?"1":"0")+"%0A";
+  }
+  abrirPeticion(1,"/pressure_sync.php",cuerpo);
+}
+
+void finalizarPeticion() {
+  bool ok=respuesta.startsWith("HTTP/1.1 200 ")||respuesta.startsWith("HTTP/1.0 200 ");
+  int inicio=respuesta.indexOf("\r\n\r\n");String cuerpo=inicio>=0?respuesta.substring(inicio+4):"";
+  if(tipoRed==1){
+    unsigned long confirmado=0;char bootConfirmado[33]={0};
+    int pos=cuerpo.indexOf("ACK ");
+    if(ok && pos>=0 && sscanf(cuerpo.c_str()+pos,"ACK %32s %lu",bootConfirmado,&confirmado)==2 && strcmp(bootConfirmado,arranque)==0 && confirmado==cola[(cabeza+enLote-1)%CAPACIDAD].secuencia){
+      Serial.printf("ACK: %u muestras; cola=%u edad=%lu ms red=%lu ms perdidas=%lu plazos=%lu\n",enLote,cantidad-enLote,(unsigned long)(millis()-cola[(cabeza+enLote-1)%CAPACIDAD].relojMs),(unsigned long)(millis()-inicioRed),(unsigned long)perdidasCola,(unsigned long)plazosPerdidos);
+      cabeza=(cabeza+enLote)%CAPACIDAD;cantidad-=enLote;enLote=0;
+      if(cantidad>=MAX_LOTE)proximoEnvio=millis()+20;
+    }else {
+      Serial.printf("Sin ACK: lote=%u TCP=%u/%u aceptados=%u red=%lu ms cola=%u perdidas=%lu\n",enLote,(unsigned)bytesConfirmadosTCP,(unsigned)peticion.length(),(unsigned)bytesEnviados,(unsigned long)(millis()-inicioRed),cantidad,(unsigned long)perdidasCola);
+      Serial.println(respuesta.substring(0,respuesta.indexOf("\r\n")));
+      Serial.println(cuerpo.substring(0,120));
+    }
+  }else if(ok && tipoRed==2){
+    if(cuerpo.indexOf("TEMP")>=0)mode="TEMP";
+    else if(cuerpo.indexOf("BUZZER")>=0)mode="BUZZER";
+    siguienteControl=3;
+  }else if(ok && tipoRed==3 && cuerpo.indexOf("AJUSTAR_CERO")>=0){
+    establecerCero();siguienteControl=4;
+  }
+  redActiva=false;redTerminada=false;
+}
+
+void atenderRed() {
+  if(redActiva){
+    continuarEscritura();
+    if(redTerminada || httpResponseComplete(respuesta.c_str(),respuesta.length())){red.close(true);finalizarPeticion();}
+    else if(millis()-inicioRed>=10000){red.close(true);redTerminada=true;}
+    return;
+  }
+  if(WiFi.status()!=WL_CONNECTED)return;
+  if(siguienteControl){uint8_t tarea=siguienteControl;siguienteControl=0;abrirPeticion(tarea,tarea==3?"/cmd.txt":"/clear_cmd.php");return;}
+  if((int32_t)(millis()-proximoControl)>=0){proximoControl=millis()+PERIODO_CONTROL;abrirPeticion(2,"/mode.txt");return;}
+  if(cantidad && (int32_t)(millis()-proximoEnvio)>=0){proximoEnvio=millis()+PERIODO_ENVIO;prepararLote();}
+}
+
+void loop() {
+  unsigned long ahora=millis();
+  if((int32_t)(ahora-proximaPresion)>=0){
+    unsigned long saltos=(ahora-proximaPresion)/PERIODO_PRESION;
+    plazosPerdidos+=saltos;proximaPresion+=(saltos+1)*PERIODO_PRESION;medirPresion();
+  }
+  atenderTemperaturas();
+  // Se conserva la entrada opcional del Nano; sin Nano la columna peso queda nan.
+  static String entrada;
+  for(uint8_t n=0;n<32 && Serial.available();n++){
+    char c=Serial.read();
+    if(c=='\n'||c=='\r'){entrada.trim();if(entrada.startsWith("P:"))pesoNano=entrada.substring(2).toFloat();entrada="";}
+    else {entrada+=c;if(entrada.length()>20)entrada="";}
+  }
+  atenderRed();delay(0);
+}
+
+```
 
 ## servidor-version7.1/clear_data.php
 
@@ -983,546 +1527,3 @@ exit;
 
 ```
 
-## firmware/GPT_V2_envio/GPT_V2_envio.ino
-
-```cpp
-#include <ESP8266WiFi.h>
-#include <DNSServer.h>
-#include <ESP8266WebServer.h>
-#include <WiFiManager.h>  // https://github.com/tzapu/WiFiManager
-#include <EEPROM.h>
-#include <Adafruit_MAX31865.h>
-#include <ESPAsyncTCP.h>
-#include "http_complete.h"
-#include <Adafruit_SPIDevice.h>
-#include <Adafruit_ADS1X15.h>
-#include <LiquidCrystal_PCF8574.h>
-#include <Wire.h>
-#include <DallasTemperature.h>
-#include <OneWire.h>
-#include <time.h>
-#include <sys/time.h>
-extern "C" {
-#include <user_interface.h>
-}
-// ===== CONFIGURACIÓN =====
-#define DOUBLE_RESET_TIME 5000  // ms entre dos resets
-#define FLAG_ADDR 0             // Dirección EEPROM para flag
-#define ZERO_ADDR 4
-#define MAX_CS 15       // GPIO15 = D8 en NodeMCU
-#define RREF 430.0      // Resistencia de referencia (ohm)
-#define RTD_TYPE PT100  // Tipo de sensor
-#define RL 2
-#define BZ 16
-#define NUM_MUESTRAS 1
-
-
-// Frecuencias configurables aqui, no desde el servidor.
-const unsigned long PERIODO_PRESION = 100; // ms: 100 = 10 muestras/segundo
-const unsigned long PERIODO_TEMPERATURA = 1000; // interna, gobierna el rele
-const unsigned long PERIODO_TEMP_EXTERNA = 2000;
-const unsigned long DS_ESPERA_MIN = 800, DS_TIMEOUT = 1200;
-const uint8_t DS_MAX_INTENTOS = 3;
-const unsigned long PERIODO_ENVIO = 500; // hasta cinco muestras por envio, adquisicion a 10 Hz
-static_assert(PERIODO_PRESION >= 20, "Revisar adquisicion para intervalos menores a 20 ms");
-const unsigned long PERIODO_CONTROL = 5000;
-const unsigned long PERIODO_RESUMEN = 1000; // CSV original: una fila/segundo
-const char CREDENCIAL[] = "CONFIGURAR_TOKEN_DEL_DISPOSITIVO";
-
-const float umbralTemp = 70.0; // temperatura límite aquí
-bool activadoPermanente = false; 
-
-unsigned long tControl = 0;
-
-
-LiquidCrystal_PCF8574 lcd(0x27);  // Dirección I2C más común (0x27 o 0x3F)
-Adafruit_ADS1115 ads;             /* Use this for the 16-bit version */
-Adafruit_MAX31865 sensorMAX = Adafruit_MAX31865(MAX_CS);
-Adafruit_SPIDevice maxSPI(MAX_CS, 1000000, SPI_BITORDER_MSBFIRST, SPI_MODE1);
-// variables de presion
-const float PRESION_MAX = 250.0;
-const float VOLTAJE_MIN = 0.6;  //@4mA
-const float VOLTAJE_MAX = 3.0;  //@20mA
-
-// peso del arduino nano
-float pesoNano = NAN;
-float tempDS = NAN;
-
-int16_t adc0;
-float tempFiltrada = NAN;
-float presFiltrada = NAN;
-
-// parámetros de filtro
-const float ALPHA_TEMP = 0.4;  // suavizado medio
-const float ALPHA_PRES = 0.4;
-
-
-
-// frilto de media
-
-float presionMuestras[NUM_MUESTRAS] = { 0 };
-int indiceMuestra = 0;
-
-// IP de tu servidor local
-const char* serverName = "servidor.example";
-
-
-String mode = "TEMP";  // modo por defecto
-
-float ajusteCero = 0.0;  //  Ajuste de cero
-
-OneWire oneWire(BZ);
-DallasTemperature sensors(&oneWire);
-DeviceAddress direccionDS;
-bool direccionDSValida=false;
-
-// ==========================================================
-void setup() {
-  Serial.begin(115200);
-  sensors.begin();
-  sensors.setResolution(12);
-  sensors.setWaitForConversion(false);
-  direccionDSValida=sensors.getAddress(direccionDS,0) && direccionDS[0]==0x28;
-  Serial.setTimeout(10);
-  // lcd.init();
-  //pinMode(BZ, OUTPUT);
-  //digitalWrite(BZ, HIGH);
-  pinMode(RL, OUTPUT);
-  digitalWrite(RL, LOW);
-  delay(1000);
-  //digitalWrite(BZ, LOW);
-
-  Wire.begin(4, 5);  // SDA, SCL
-  delay(100);
-  lcd.begin(16, 2);       // LCD de 16x2
-  lcd.setBacklight(255);  // Encender luz de fondo
-
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("INICIANDO...");
-
-  lcd.setCursor(0, 1);
-  lcd.print("UIDET IEA");
-  delay(1000);  // Delay important
-
-  // 3. Inicializar ADS1115
-  //Serial.println("Iniciando ADS1115...");
-  if (!ads.begin()) {
-    // Serial.println("Fallo ADS1115!");
-    lcd.clear();
-    lcd.print("Error ADS1115");
-    while (1) delay(100);
-  }
-  ads.setGain(GAIN_ONE);
-  ads.setDataRate(RATE_ADS1115_128SPS);
-  // Serial.println("ADS1115 OK");
-
-  //Serial.println("\nIniciando sensor MAX31865...");
-  sensorMAX.begin(MAX31865_2WIRE);
-  maxSPI.begin();
-  // Serial.println("Listo. Leyendo temperatura...");
-
-
-  //Serial.println("\n\nIniciando...");
-
-  EEPROM.begin(16);  //en vez de 4, algo más grande (16 bytes alcanza)
-  byte flag = EEPROM.read(FLAG_ADDR);
-
-  if (flag == 0xAA) {
-    // Serial.println("🟡 Doble reset detectado → modo configuración Wi-Fi");
-    EEPROM.write(FLAG_ADDR, 0x00);
-    EEPROM.commit();
-    startConfigPortal();
-  } else {
-    EEPROM.write(FLAG_ADDR, 0xAA);
-    EEPROM.commit();
-    delay(DOUBLE_RESET_TIME);
-    EEPROM.write(FLAG_ADDR, 0x00);
-    EEPROM.commit();
-    startNormalMode();
-  }
-  //    establecerCero(); // Llama a la función para ajustar el cero
-  ajusteCero = leerAjusteCeroEEPROM();
-    configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");  // Argentina UTC-3
-
-  Serial.println("Sincronizando hora...");
-  time_t now = time(nullptr);
-
-  while (now < 1000000000) {
-    delay(500);
-    Serial.print(".");
-    now = time(nullptr);
-  }
-  Serial.println("\nHora sincronizada.");
-  iniciarAdquisicion();
-}
-
-
-void establecerCero() {
-  adc0 = ads.readADC_Differential_0_3();
-  float Volt_leido = adc0 * (4.096 / 32768);
-  float presionActual = ((Volt_leido - VOLTAJE_MIN) / (VOLTAJE_MAX - VOLTAJE_MIN)) * PRESION_MAX;
-  ajusteCero = presionActual;
-  guardarAjusteCeroEEPROM(ajusteCero);  // <<--- guardar en EEPROM
-                                        // Serial.println("Ajuste de cero configurado: " + String(ajusteCero));
-}
-
-void guardarAjusteCeroEEPROM(float valor) {
-  EEPROM.put(ZERO_ADDR, valor);  // guarda el float en ZERO_ADDR
-  EEPROM.commit();
-}
-
-float leerAjusteCeroEEPROM() {
-  float valor;
-  EEPROM.get(ZERO_ADDR, valor);
-
-  // por si la EEPROM está "sucia"
-  if (isnan(valor) || valor < -PRESION_MAX || valor > PRESION_MAX) {
-    valor = 0.0;
-  }
-
-  return valor;
-}
-
-
-float calcularMediaMovil(float nuevaMuestra) {
-
-  presionMuestras[indiceMuestra] = nuevaMuestra;       // nueva muestra
-  indiceMuestra = (indiceMuestra + 1) % NUM_MUESTRAS;  // Mover al siguiente índice
-
-  float suma = 0;
-  for (int i = 0; i < NUM_MUESTRAS; i++) {
-    suma += presionMuestras[i];  // Sumar todas las muestras
-  }
-  return suma / NUM_MUESTRAS;  // Retornar media
-}
-
-float filtrarEMA(float muestra, float valorPrevio, float alpha) {
-  if (isnan(valorPrevio)) {
-    // Primera vez: inicializar con la propia medida
-    return muestra;
-  }
-  return valorPrevio + alpha * (muestra - valorPrevio);
-}
-
-// ==========================================================
-// Portal WiFiManager para configurar SSID y password
-void startConfigPortal() {
-  WiFiManager wm;
-  // Configurar timeout más corto para no bloquear tanto el LCD
-  wm.setConfigPortalTimeout(180);
-  wm.setConnectTimeout(30);
-
-  wm.setDebugOutput(true);
-  const char* apName = "ESP8266-Setup";
-
-  if (!wm.startConfigPortal(apName)) {
-    //  Serial.println("❌ No se pudo configurar. Reiniciando...");
-    delay(3000);
-    ESP.restart();
-  }
-
-  // Serial.println("✅ Nueva configuración guardada. Reiniciando...");
-  delay(2000);
-  ESP.restart();
-}
-
-// ==========================================================
-// Conexión normal (usa la red guardada)
-void startNormalMode() {
-  WiFiManager wm;
-  // Configurar timeout
-  wm.setConnectTimeout(30);
-  if (!wm.autoConnect("ESP8266-Setup")) {
-    // Serial.println("❌ No se pudo conectar. Reiniciando...");
-    delay(3000);
-    ESP.restart();
-  }
-  delay(2000);
-
-  // Serial.println("✅ Conectado a Wi-Fi");
-  // Serial.print("SSID: ");
-  // Serial.println(WiFi.SSID());
-  // Serial.print("IP local: ");
-  // Serial.println(WiFi.localIP());
-}
-
-// ==========================================================
-
-// Cola RAM: 200 muestras, unos 20 s a 10 Hz. No persiste al apagar.
-// pressure_sync.php guarda el CSV original a 1 Hz y presion_10hz.csv a 10 Hz.
-// T1/T2/peso son el ultimo valor disponible. Tiempo de adquisicion, no de recepcion.
-// Reloj NTP en milisegundos; relojMs permite evaluar intervalos aunque NTP corrija la hora.
-struct Muestra { uint64_t tiempoMs; uint32_t secuencia, relojMs; float presion, presionSinFiltro, t1, t2, peso; bool resumen; };
-const uint16_t CAPACIDAD = 200;
-const uint16_t MAX_LOTE = 5; // peticion pequena enviada de una vez
-Muestra cola[CAPACIDAD];
-uint16_t cabeza=0, cantidad=0, enLote=0;
-unsigned long proximaPresion=0, proximaTemperatura=0, proximoEnvio=0, proximoControl=0;
-unsigned long inicioMAX=0, inicioDS=0, inicioRed=0, proximoResumen=0;
-uint32_t secuencia=0;
-char arranque[33];
-uint32_t perdidasCola=0, plazosPerdidos=0;
-uint8_t faseMAX=0, tipoRed=0, siguienteControl=0;
-bool redActiva=false, redTerminada=false;
-uint8_t faseDS=0, intentosDS=0;
-unsigned long proximaDS=0, revisionDS=0, proximoLCD=0;
-uint32_t erroresDS=0;
-AsyncClient red;
-String peticion, respuesta;
-size_t bytesEnviados=0;
-size_t bytesConfirmadosTCP=0;
-bool salidaPendiente=false;
-const size_t MAX_PETICION=1400;
-
-void continuarEscritura() {
-  if (!red.connected()) return;
-  // Una sola insercion: nunca reenviar bytes ya aceptados por tcp_write.
-  if (salidaPendiente) {
-    if(red.send())salidaPendiente=false;
-    return;
-  }
-  if(bytesEnviados || !red.canSend())return;
-  if(peticion.length()>MAX_PETICION){
-    Serial.printf("Peticion demasiado grande: %u bytes; lote conservado\n",(unsigned)peticion.length());
-    red.close(true);redTerminada=true;return;
-  }
-  if(red.space()<peticion.length())return;
-  bytesEnviados=red.add(peticion.c_str(),peticion.length(),ASYNC_WRITE_FLAG_COPY);
-  if(bytesEnviados!=peticion.length()){
-    if(bytesEnviados){red.close(true);redTerminada=true;}
-    return;
-  }
-  salidaPendiente=!red.send();
-}
-
-void iniciarAdquisicion() {
-  Serial.println("TGN envio v2: 10 Hz, lotes de hasta 5 muestras");
-  respuesta.reserve(2048); peticion.reserve(1400);
-  uint32_t azar[4];os_get_random((unsigned char*)azar,sizeof(azar));
-  snprintf(arranque,sizeof(arranque),"%08lx%08lx%08lx%08lx",(unsigned long)azar[0],(unsigned long)azar[1],(unsigned long)azar[2],(unsigned long)azar[3]);
-  proximoResumen=millis()+PERIODO_RESUMEN;
-  red.onConnect([](void*,AsyncClient* c){c->setNoDelay(true);});
-  red.onAck([](void*,AsyncClient*,size_t n,uint32_t){bytesConfirmadosTCP+=n;});
-  red.onData([](void*,AsyncClient* c,void* datos,size_t n){
-    if(respuesta.length()+n>4096){c->close(true);redTerminada=true;return;}
-    respuesta.concat((const char*)datos,n);
-  });
-  red.onDisconnect([](void*,AsyncClient*){redTerminada=true;});
-  red.onError([](void*,AsyncClient*,int8_t){redTerminada=true;});
-  WiFi.setAutoReconnect(true);
-  proximaPresion=millis()+PERIODO_PRESION;
-  proximaTemperatura=millis(); proximoEnvio=millis()+PERIODO_ENVIO;
-  proximoControl=millis()+PERIODO_CONTROL;
-}
-
-void medirPresion() {
-  struct timeval tv;gettimeofday(&tv,nullptr);
-  uint32_t instante=millis();
-  adc0=ads.readADC_Differential_0_3();
-  float voltaje=adc0*(4.096f/32768.0f);
-  float presion=((voltaje-VOLTAJE_MIN)/(VOLTAJE_MAX-VOLTAJE_MIN))*PRESION_MAX-ajusteCero;
-  // Conserva escala, filtro y comportamiento fuera de rango del original.
-  if(presion>0 && presion<PRESION_MAX+10)
-    presFiltrada=calcularMediaMovil(filtrarEMA(presion,presFiltrada,ALPHA_PRES));
-  else presFiltrada=0;
-  if(cantidad<CAPACIDAD){
-    bool resumen=(int32_t)(instante-proximoResumen)>=0;
-    if(resumen)proximoResumen+=((instante-proximoResumen)/PERIODO_RESUMEN+1)*PERIODO_RESUMEN;
-    cola[(cabeza+cantidad)%CAPACIDAD]={(uint64_t)tv.tv_sec*1000+tv.tv_usec/1000,++secuencia,instante,presFiltrada,presion,tempFiltrada,tempDS,pesoNano,resumen};
-    cantidad++;
-  }else perdidasCola++;
-}
-
-void atenderTemperaturas() {
-  unsigned long ahora=millis();
-  if((int32_t)(ahora-proximaTemperatura)>=0 && faseMAX==0){
-    proximaTemperatura=ahora+PERIODO_TEMPERATURA;
-    // Mismo single-shot de Adafruit, separado en fases para no detener presion.
-    sensorMAX.clearFault(); sensorMAX.enableBias(true); inicioMAX=millis(); faseMAX=1;
-
-  }
-  if(faseMAX==1 && millis()-inicioMAX>=10){
-    // Configuracion original: bias, single-shot, PT100 de 2 hilos, filtro 60 Hz.
-    uint8_t comando[2]={0x80,0xA0}; maxSPI.write(comando,2);
-    inicioMAX=millis();faseMAX=2;
-  }else if(faseMAX==2 && millis()-inicioMAX>=65){
-    uint8_t direccion=MAX31865_RTDMSB_REG, datos[2]={0,0};
-    bool ok=maxSPI.write_then_read(&direccion,1,datos,2);
-    uint16_t raw=((uint16_t)datos[0]<<8)|datos[1];
-    uint8_t fallo=sensorMAX.readFault();sensorMAX.enableBias(false);
-    float t=sensorMAX.calculateTemperature(raw>>1,100.0,RREF);
-    if(!ok || fallo || (raw&1) || !isfinite(t) || t < -50 || t > 200){tempFiltrada=NAN;sensorMAX.clearFault();}
-    else tempFiltrada=filtrarEMA(t,tempFiltrada,ALPHA_TEMP);
-    if(tempFiltrada>umbralTemp && !activadoPermanente){digitalWrite(RL,HIGH);activadoPermanente=true;}
-    faseMAX=0;
-  }
-  atenderTemperaturaExterna();
-  if((int32_t)(millis()-proximoLCD)>=0 && (int32_t)(proximaPresion-millis())>20){
-    proximoLCD=millis()+1000;
-    char texto[32];lcd.setCursor(0,0);
-    snprintf(texto,sizeof(texto),"T:%5.1f T:%5.1f  ",tempFiltrada,tempDS);lcd.print(texto);
-    lcd.setCursor(0,1);snprintf(texto,sizeof(texto),"p:%6.1f Br     ",presFiltrada);lcd.print(texto);
-  }
-}
-
-// Cada llamada realiza un paso breve; nunca espera con delay ni bucles de conversion.
-void falloTemperaturaExterna(const char* motivo) {
-  ++erroresDS;tempDS=NAN;faseDS=0;
-  Serial.printf("DS18B20: %s; fallos=%lu\n",motivo,(unsigned long)erroresDS);
-}
-
-void atenderTemperaturaExterna() {
-  unsigned long ahora=millis();
-  if(mode!="TEMP"){faseDS=0;tempDS=NAN;return;}
-  // Prioridad a la siguiente adquisicion de presion (100 ms).
-  if((int32_t)(proximaPresion-ahora)<20)return;
-  if(faseDS==0){
-    if((int32_t)(ahora-proximaDS)<0)return;
-    proximaDS=ahora+PERIODO_TEMP_EXTERNA;
-    if(!direccionDSValida){
-      direccionDSValida=sensors.getAddress(direccionDS,0) && direccionDS[0]==0x28;
-      if(!direccionDSValida){falloTemperaturaExterna("direccion no detectada");return;}
-    }
-    if(!oneWire.reset()){falloTemperaturaExterna("sin pulso de presencia");return;}
-    sensors.requestTemperatures();inicioDS=millis();revisionDS=inicioDS+DS_ESPERA_MIN;
-    intentosDS=0;faseDS=1;return;
-  }
-  if((int32_t)(ahora-revisionDS)<0)return;
-  if(faseDS==1){
-    if(sensors.isConversionComplete()){faseDS=2;revisionDS=ahora;return;}
-    if(ahora-inicioDS>=DS_TIMEOUT){falloTemperaturaExterna("conversion no termina");return;}
-    revisionDS=ahora+20;return;
-  }
-  // Leer directamente por direccion guardada: no buscar el sensor cada vez.
-  uint8_t scratch[9]={0};const char* error=nullptr;
-  bool leido=sensors.readScratchPad(direccionDS,scratch);
-  bool todoCero=true;for(uint8_t i=0;i<9;i++)if(scratch[i])todoCero=false;
-  if(!leido)error="fallo al leer bus";
-  else if(todoCero||OneWire::crc8(scratch,8)!=scratch[8])error="datos/CRC invalidos";
-  else {
-    int16_t raw=(int16_t)(((uint16_t)scratch[1]<<8)|scratch[0]);
-    switch(scratch[4]&0x60){case 0x00:raw&=~7;break;case 0x20:raw&=~3;break;case 0x40:raw&=~1;break;}
-    float t=raw/16.0f;
-    if(t < -55 || t > 125)error="temperatura fuera de rango";
-    else {tempDS=t;faseDS=0;return;}
-  }
-  ++intentosDS;
-  Serial.printf("DS18B20: intento %u/%u, %s\n",intentosDS,DS_MAX_INTENTOS,error);
-  if(intentosDS>=DS_MAX_INTENTOS){falloTemperaturaExterna(error);return;}
-  revisionDS=millis()+20; // Releer la misma conversion sin bloquear la presion.
-}
-
-void abrirPeticion(uint8_t tipo,const char* ruta,const String& cuerpo="") {
-  tipoRed=tipo;respuesta="";bytesEnviados=0;bytesConfirmadosTCP=0;salidaPendiente=false;redTerminada=false;
-  peticion=String(tipo==1?"POST ":"GET ")+ruta+" HTTP/1.1\r\nHost: servidor.example\r\nConnection: close\r\n";
-  if(tipo==1)peticion+="Content-Type: application/x-www-form-urlencoded\r\nContent-Length: "+String(cuerpo.length())+"\r\n";
-  peticion+="\r\n";peticion+=cuerpo;inicioRed=millis();redActiva=true;
-  if(!red.connect(IPAddress(192,168,0,129),80))redTerminada=true;
-}
-
-void prepararLote() {
-  if(!enLote)enLote=min(cantidad,MAX_LOTE);
-  String cuerpo=String("boot=")+arranque+"&token="+CREDENCIAL+"&data=";cuerpo.reserve(8192);
-  for(uint16_t i=0;i<enLote;i++){
-    const Muestra& m=cola[(cabeza+i)%CAPACIDAD];
-    char tiempo[24];snprintf(tiempo,sizeof(tiempo),"%llu",(unsigned long long)m.tiempoMs);
-    cuerpo+=String(m.secuencia)+","+tiempo+","+String(m.relojMs)+","+String(m.presionSinFiltro,4)+","+String(m.presion,2)+","+String(m.t1,1)+","+String(m.t2,1)+","+String(m.peso,2)+","+(m.resumen?"1":"0")+"%0A";
-  }
-  abrirPeticion(1,"/pressure_sync.php",cuerpo);
-}
-
-void finalizarPeticion() {
-  bool ok=respuesta.startsWith("HTTP/1.1 200 ")||respuesta.startsWith("HTTP/1.0 200 ");
-  int inicio=respuesta.indexOf("\r\n\r\n");String cuerpo=inicio>=0?respuesta.substring(inicio+4):"";
-  if(tipoRed==1){
-    unsigned long confirmado=0;char bootConfirmado[33]={0};
-    int pos=cuerpo.indexOf("ACK ");
-    if(ok && pos>=0 && sscanf(cuerpo.c_str()+pos,"ACK %32s %lu",bootConfirmado,&confirmado)==2 && strcmp(bootConfirmado,arranque)==0 && confirmado==cola[(cabeza+enLote-1)%CAPACIDAD].secuencia){
-      Serial.printf("ACK: %u muestras; cola=%u edad=%lu ms red=%lu ms perdidas=%lu plazos=%lu\n",enLote,cantidad-enLote,(unsigned long)(millis()-cola[(cabeza+enLote-1)%CAPACIDAD].relojMs),(unsigned long)(millis()-inicioRed),(unsigned long)perdidasCola,(unsigned long)plazosPerdidos);
-      cabeza=(cabeza+enLote)%CAPACIDAD;cantidad-=enLote;enLote=0;
-      if(cantidad>=MAX_LOTE)proximoEnvio=millis()+20;
-    }else {
-      Serial.printf("Sin ACK: lote=%u TCP=%u/%u aceptados=%u red=%lu ms cola=%u perdidas=%lu\n",enLote,(unsigned)bytesConfirmadosTCP,(unsigned)peticion.length(),(unsigned)bytesEnviados,(unsigned long)(millis()-inicioRed),cantidad,(unsigned long)perdidasCola);
-      Serial.println(respuesta.substring(0,respuesta.indexOf("\r\n")));
-      Serial.println(cuerpo.substring(0,120));
-    }
-  }else if(ok && tipoRed==2){
-    if(cuerpo.indexOf("TEMP")>=0)mode="TEMP";
-    else if(cuerpo.indexOf("BUZZER")>=0)mode="BUZZER";
-    siguienteControl=3;
-  }else if(ok && tipoRed==3 && cuerpo.indexOf("AJUSTAR_CERO")>=0){
-    establecerCero();siguienteControl=4;
-  }
-  redActiva=false;redTerminada=false;
-}
-
-void atenderRed() {
-  if(redActiva){
-    continuarEscritura();
-    if(redTerminada || httpResponseComplete(respuesta.c_str(),respuesta.length())){red.close(true);finalizarPeticion();}
-    else if(millis()-inicioRed>=10000){red.close(true);redTerminada=true;}
-    return;
-  }
-  if(WiFi.status()!=WL_CONNECTED)return;
-  if(siguienteControl){uint8_t tarea=siguienteControl;siguienteControl=0;abrirPeticion(tarea,tarea==3?"/cmd.txt":"/clear_cmd.php");return;}
-  if((int32_t)(millis()-proximoControl)>=0){proximoControl=millis()+PERIODO_CONTROL;abrirPeticion(2,"/mode.txt");return;}
-  if(cantidad && (int32_t)(millis()-proximoEnvio)>=0){proximoEnvio=millis()+PERIODO_ENVIO;prepararLote();}
-}
-
-void loop() {
-  unsigned long ahora=millis();
-  if((int32_t)(ahora-proximaPresion)>=0){
-    unsigned long saltos=(ahora-proximaPresion)/PERIODO_PRESION;
-    plazosPerdidos+=saltos;proximaPresion+=(saltos+1)*PERIODO_PRESION;medirPresion();
-  }
-  atenderTemperaturas();
-  // Se conserva la entrada opcional del Nano; sin Nano la columna peso queda nan.
-  static String entrada;
-  for(uint8_t n=0;n<32 && Serial.available();n++){
-    char c=Serial.read();
-    if(c=='\n'||c=='\r'){entrada.trim();if(entrada.startsWith("P:"))pesoNano=entrada.substring(2).toFloat();entrada="";}
-    else {entrada+=c;if(entrada.length()>20)entrada="";}
-  }
-  atenderRed();delay(0);
-}
-
-```
-
-## firmware/GPT_V2_envio/http_complete.h
-
-```cpp
-#pragma once
-#include <stddef.h>
-#include <string.h>
-// Only finish a fixed-length response after all bytes have arrived.
-// Unknown framing falls back to the existing disconnect/timeout handling.
-inline bool httpResponseComplete(const char* s, size_t n) {
-  const char* end=strstr(s,"\r\n\r\n");
-  if(!end)return false;
-  const char* line=strstr(s,"\r\n");
-  if(!line)return false;
-  line+=2;bool found=false;size_t length=0;
-  while(line<end){
-    const char* next=strstr(line,"\r\n");if(!next)return false;
-    const char* colon=(const char*)memchr(line,':',next-line);
-    if(colon){
-      size_t count=colon-line;char name[32]={0};
-      if(count<sizeof(name))for(size_t i=0;i<count;i++)name[i]=(line[i]>='A'&&line[i]<='Z')?line[i]+32:line[i];
-      if(strcmp(name,"transfer-encoding")==0)return false;
-      if(strcmp(name,"content-length")==0){
-        if(found)return false;
-        const char* p=colon+1;while(p<next&&(*p==' '||*p=='\t'))p++;
-        if(p==next||*p<'0'||*p>'9')return false;
-        while(p<next&&*p>='0'&&*p<='9'){length=length*10+(*p++-'0');if(length>4096)return false;}
-        while(p<next&&(*p==' '||*p=='\t'))p++;
-        if(p!=next)return false;found=true;
-      }
-    }
-    line=next+2;
-  }
-  size_t header=(end-s)+4;
-  return found&&n>=header&&n-header>=length;
-}
-
-```
