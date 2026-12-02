@@ -6,6 +6,7 @@
 
 | Proyecto o experiencia | Trabajo realizado |
 | --- | --- |
+| [Sensor y servidor IoT](sensor-servidor-iot/) | Adquisición de presión y temperatura, envío Wi-Fi, panel web y registros CSV. |
 | [Celda de carga con ESP32](celda-de-carga/) | Integración de celda comercial de 500 kg, HX711, ensayos y simulaciones. |
 | [Cabina UV](cabina-uv/) | Diseño, electrónica y construcción para curado de muestras de roca. |
 | [Tomamuestras para reactor](tomamuestras-reactor/) | Diseño y construcción, impresión 3D, electrónica y control de muestreo de aguas residuales. |
