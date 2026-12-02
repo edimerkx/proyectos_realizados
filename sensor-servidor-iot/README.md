@@ -27,31 +27,33 @@ Las fotos documentan el montaje existente. La captura del panel más reciente co
 
 ## Código de referencia
 
-[Descargar servidor y firmware sin credenciales](codigo-referencia.zip).
+[Leer el código en GitHub](CODIGO_REFERENCIA.md) · [Ver el proyecto en el portafolio](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot)
+
+[Descargar servidor y firmware sin credenciales](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/codigo-referencia.zip).
 
 ### Equipo con los sensores y sus conexiones
 
-![Equipo con los sensores y sus conexiones](equipo-sensores.jpeg)
+![Equipo con los sensores y sus conexiones](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/equipo-sensores.jpeg)
 
 ### Interior del equipo de adquisición
 
-![Interior del equipo de adquisición](electronica.jpeg)
+![Interior del equipo de adquisición](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/electronica.jpeg)
 
 ### Montaje y conexiones en el equipo de ensayo
 
-![Montaje y conexiones en el equipo de ensayo](montaje-campo-1.jpeg)
+![Montaje y conexiones en el equipo de ensayo](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/montaje-campo-1.jpeg)
 
 ### Detalle del trabajo de montaje
 
-![Detalle del trabajo de montaje](montaje-campo-2.jpeg)
+![Detalle del trabajo de montaje](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/montaje-campo-2.jpeg)
 
 ### Instrumentación instalada
 
-![Instrumentación instalada](montaje-campo-3.jpeg)
+![Instrumentación instalada](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/montaje-campo-3.jpeg)
 
 ### Vista 3D de la placa electrónica
 
-![Vista 3D de la placa electrónica](pcb-3d.png)
+![Vista 3D de la placa electrónica](https://edimerk-torres-portafolio.russetchaff8.chatgpt.site/sensor-servidor-iot/pcb-3d.png)
 
 ## Para revisar el código
 
